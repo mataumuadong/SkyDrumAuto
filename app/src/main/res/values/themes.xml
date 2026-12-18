@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.SkyDrumAuto" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#0EA5E9</item>
+        <item name="colorSecondary">#22C55E</item>
+        <item name="android:windowBackground">#0F172A</item>
+        <item name="android:statusBarColor">#0B1220</item>
+    </style>
+</resources>

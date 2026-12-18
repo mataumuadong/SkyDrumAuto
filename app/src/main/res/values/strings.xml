@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Sky Drum Auto</string>
+    <string name="accessibility_service_desc">Hiển thị thanh điều khiển nổi và tự động chạm 8 mặt trống Drum trong Sky: Children of the Light.</string>
+</resources>
