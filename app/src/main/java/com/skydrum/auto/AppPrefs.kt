@@ -59,7 +59,8 @@ object AppPrefs {
     fun loadBarPos(ctx: Context, isLandscape: Boolean): Pair<Int, Int>? {
         val suffix = if (isLandscape) "land" else "port"
         val p = prefs(ctx)
-        if (!p.contains("bar_x_$suffix") \vert{}\vert{} !p.contains("bar_y_$suffix")) return null
+        if (!p.contains("bar_x_$suffix")) return null
+        if (!p.contains("bar_y_$suffix")) return null
         return p.getInt("bar_x_$suffix", 40) to p.getInt("bar_y_$suffix", 80)
     }
 
