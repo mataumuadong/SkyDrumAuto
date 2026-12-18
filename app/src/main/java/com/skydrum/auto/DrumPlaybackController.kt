@@ -205,7 +205,7 @@ object DrumPlaybackController {
                             lastUiMs = nowMs
                             val loopTxt = "${loopIdx + 1}/${if (loops == 0) "∞" else loops}"
                             val hitTxt = if (ev.pads.isEmpty()) "nghỉ" else ev.pads.joinToString("+") { (it + 1).toString() }
-                               postStatus("Vòng $loopTxt \vert{} Bước ${i + 1}/${events.size} \vert{} Pad:$hitTxt")
+                            postStatus("Vòng $loopTxt, bước ${i + 1}/${events.size}, pad: $hitTxt")
                         }
                     }
 
