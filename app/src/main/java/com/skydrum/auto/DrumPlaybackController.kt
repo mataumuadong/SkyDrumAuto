@@ -1,226 +1,275 @@
 package com.skydrum.auto
 
-import org.json.JSONArray
-import org.json.JSONObject
-import java.nio.ByteBuffer
-import java.nio.charset.CodingErrorAction
-import kotlin.math.abs
+import android.os.Handler
+import android.os.Looper
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
-object SheetParser {
+object DrumPlaybackController {
 
-    private val TOKEN_REGEX = Regex("""\[[^\]]+\]|[1-8](?:\+[1-8])+|[1-8]|[.\-_]""")
-    private val TRAILING_DIGIT_REGEX = Regex("""(\d+)$""")
-    private val PAD_DIGIT_REGEX = Regex("""[1-8]""")
+    interface Listener {
+        fun onStatus(text: String) {}
+        fun onPlayStateChanged(playing: Boolean, paused: Boolean) {}
+        fun onStepChanged(col: Int) {}
+        fun onServiceChanged(connected: Boolean) {}
+    }
 
-    fun parseSequencer(grid: Array<BooleanArray>, bpm: Double): SongData {
-        if (bpm <= 0.0) throw IllegalArgumentException("BPM phải lớn hơn 0.")
-        val stepSec = (60.0 / bpm) / 4.0 // 1 ô = nốt móc kép 1/16
-        val events = ArrayList<DrumEvent>(DrumPresets.STEPS)
-        var anyHit = false
-        var noteCount = 0
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val listeners = CopyOnWriteArraySet<Listener>()
 
-        for (col in 0 until DrumPresets.STEPS) {
-            val pads = ArrayList<Int>()
-            for (row in 0 until DrumPresets.PADS) {
-                if (grid[row][col]) {
-                    pads.add(row)
-                    noteCount++
+    private val stopFlag = AtomicBoolean(true)
+    private val pauseFlag = AtomicBoolean(false)
+    private val runId = AtomicLong(0L)
+
+    @Volatile
+    private var workerThread: Thread? = null
+
+    @Volatile
+    var currentSong: SongData? = null
+        private set
+
+    @Volatile
+    var sourceLabel: String = "Chưa nạp bài"
+        private set
+
+    @Volatile
+    var isSequencerMode: Boolean = false
+        private set
+
+    @Volatile
+    var holdMs: Long = 30L
+
+    @Volatile
+    var countdownSec: Double = 2.0
+
+    @Volatile
+    var maxLoops: Int = 0
+
+    @Volatile
+    var speed: Double = 1.0
+
+    val isPlaying: Boolean
+        get() = workerThread?.isAlive == true && !stopFlag.get()
+
+    val isPaused: Boolean
+        get() = isPlaying && pauseFlag.get()
+
+    fun addListener(l: Listener) {
+        listeners.add(l)
+    }
+
+    fun removeListener(l: Listener) {
+        listeners.remove(l)
+    }
+
+    fun notifyServiceChanged(connected: Boolean) {
+        mainHandler.post { listeners.forEach { it.onServiceChanged(connected) } }
+    }
+
+    fun postStatus(text: String) {
+        mainHandler.post { listeners.forEach { it.onStatus(text) } }
+    }
+
+    private fun postPlayState(playing: Boolean, paused: Boolean) {
+        mainHandler.post { listeners.forEach { it.onPlayStateChanged(playing, paused) } }
+    }
+
+    private fun postStep(col: Int) {
+        mainHandler.post { listeners.forEach { it.onStepChanged(col) } }
+    }
+
+    fun setSong(
+        song: SongData,
+        label: String,
+        sequencerMode: Boolean,
+        holdMs: Long,
+        countdownSec: Double,
+        maxLoops: Int,
+        speed: Double
+    ) {
+        this.currentSong = song
+        this.sourceLabel = label
+        this.isSequencerMode = sequencerMode
+        this.holdMs = holdMs.coerceIn(18L, 150L)
+        this.countdownSec = countdownSec.coerceIn(0.0, 15.0)
+        this.maxLoops = maxLoops.coerceAtLeast(0)
+        this.speed = speed.coerceIn(0.2, 4.0)
+        postStatus("Đã nạp: $label (${song.noteCount} nốt)")
+    }
+
+    fun togglePlayPause(service: DrumAccessibilityService) {
+        if (isPlaying) {
+            if (pauseFlag.get()) {
+                pauseFlag.set(false)
+                postPlayState(playing = true, paused = false)
+                postStatus("Tiếp tục phát...")
+            } else {
+                pauseFlag.set(true)
+                postPlayState(playing = true, paused = true)
+                postStatus("Tạm dừng")
+            }
+            return
+        }
+
+        val song = currentSong
+        if (song == null) {
+            postStatus("Chưa nạp bài! Hãy mở app chọn bài.")
+            return
+        }
+        start(service, song, isSequencerMode, countdownSec, maxLoops, speed, holdMs)
+    }
+
+    fun startOneShot(service: DrumAccessibilityService, song: SongData, hold: Long) {
+        stop()
+        start(service, song, sequencerMode = false, cdSec = 1.5, loops = 1, spd = 1.0, hold = hold)
+    }
+
+    fun stop() {
+        runId.incrementAndGet()
+        stopFlag.set(true)
+        pauseFlag.set(false)
+        val t = workerThread
+        if (t != null && t !== Thread.currentThread()) {
+            t.interrupt()
+        }
+        postPlayState(playing = false, paused = false)
+        postStep(-1)
+        postStatus("Đã dừng phát.")
+    }
+
+    private fun start(
+        service: DrumAccessibilityService,
+        song: SongData,
+        sequencerMode: Boolean,
+        cdSec: Double,
+        loops: Int,
+        spd: Double,
+        hold: Long
+    ) {
+        service.ensureLockedBeforePlay()
+
+        val myRunId = runId.incrementAndGet()
+        stopFlag.set(false)
+        pauseFlag.set(false)
+        postPlayState(playing = true, paused = false)
+
+        val thread = Thread({
+            try {
+                var rem = cdSec
+                while (rem > 0.0 && !stopFlag.get() && runId.get() == myRunId) {
+                    postStatus("Bắt đầu sau %.1fs...".format(rem))
+                    val sleepMs = (minOf(0.2, rem) * 1000.0).toLong().coerceAtLeast(50L)
+                    try {
+                        Thread.sleep(sleepMs)
+                    } catch (_: InterruptedException) {
+                        if (stopFlag.get() || runId.get() != myRunId) return@Thread
+                    }
+                    rem -= sleepMs / 1000.0
+                }
+                if (stopFlag.get() || runId.get() != myRunId) return@Thread
+
+                var loopIdx = 0
+                var lastUiMs = 0L
+                val events = song.events
+                val totalScaledNano = ((song.totalDurationSec / spd) * 1_000_000_000.0).toLong()
+                val desiredHoldMs = hold.coerceIn(18L, 150L)
+
+                while (!stopFlag.get() && runId.get() == myRunId) {
+                    if (loops > 0 && loopIdx >= loops) break
+
+                    val baseNanoRef = longArrayOf(System.nanoTime())
+                    for (i in events.indices) {
+                        if (stopFlag.get() || runId.get() != myRunId) break
+
+                        val ev = events[i]
+                        val offsetNano = ((ev.timeSec / spd) * 1_000_000_000.0).toLong()
+                        if (!waitUntil(baseNanoRef[0] + offsetNano, baseNanoRef, myRunId)) break
+
+                        if (sequencerMode && ev.marker >= 0) {
+                            postStep(ev.marker)
+                        }
+
+                        if (ev.pads.isNotEmpty()) {
+                            val actualHoldMs = if (i + 1 < events.size) {
+                                val gapMs = ((events[i + 1].timeSec - ev.timeSec) / spd * 1000.0).toLong()
+                                minOf(desiredHoldMs, (gapMs - 8L).coerceAtLeast(18L))
+                            } else {
+                                desiredHoldMs
+                            }
+                            service.tapPads(ev.pads, actualHoldMs)
+                        }
+
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lastUiMs > 120L || i == 0) {
+                            lastUiMs = nowMs
+                            val loopTxt = "${loopIdx + 1}/${if (loops == 0) "∞" else loops}"
+                            val hitTxt = if (ev.pads.isEmpty()) "nghỉ" else ev.pads.joinToString("+") { (it + 1).toString() }
+                            postStatus("Vòng $loopTxt \vert{} Bước ${i + 1}/${events.size} \vert{} Pad:$hitTxt")
+                        }
+                    }
+
+                    if (!stopFlag.get() && runId.get() == myRunId && (loops == 0 || loopIdx + 1 < loops)) {
+                        waitUntil(baseNanoRef[0] + totalScaledNano, baseNanoRef, myRunId)
+                    }
+                    loopIdx++
+                }
+            } finally {
+                if (runId.get() == myRunId) {
+                    val wasStopped = stopFlag.get()
+                    stopFlag.set(true)
+                    pauseFlag.set(false)
+                    if (workerThread === Thread.currentThread()) {
+                        workerThread = null
+                    }
+                    postPlayState(playing = false, paused = false)
+                    postStep(-1)
+                    postStatus(if (wasStopped) "Đã dừng phát." else "Đã phát xong.")
                 }
             }
-            if (pads.isNotEmpty()) anyHit = true
-            events.add(DrumEvent(col * stepSec, pads, col))
-        }
+        }, "SkyDrumPlayer-$myRunId")
 
-        if (!anyHit) {
-            throw IllegalArgumentException("Lưới nhịp trống đang rỗng. Hãy chọn ít nhất 1 ô.")
-        }
-
-        return SongData(
-            name = "Lưới nhịp 8×16",
-            bpm = bpm,
-            events = events,
-            totalDurationSec = DrumPresets.STEPS * stepSec,
-            noteCount = noteCount,
-            skippedCount = 0
-        )
+        workerThread = thread
+        thread.start()
     }
 
-    fun parseText(rawText: String, bpm: Double, subdivision: Int): SongData {
-        if (bpm <= 0.0) throw IllegalArgumentException("BPM phải lớn hơn 0.")
-        val cleaned = rawText.lineSequence()
-            .filter { !it.trim().startsWith("#") }
-            .joinToString("\n") { it.replace("|", " ") }
-
-        val tokens = TOKEN_REGEX.findAll(cleaned).map { it.value }.toList()
-        if (tokens.isEmpty()) {
-            throw IllegalArgumentException("Không tìm thấy nốt hợp lệ trong ô Sheet Text.")
-        }
-
-        val stepSec = (60.0 / bpm) * (4.0 / subdivision.toDouble())
-        val events = ArrayList<DrumEvent>()
-        var noteCount = 0
-
-        tokens.forEachIndexed { idx, tok ->
-            if (tok != "." && tok != "-" && tok != "_") {
-                val pads = PAD_DIGIT_REGEX.findAll(tok)
-                    .map { it.value.toInt() - 1 }
-                    .distinct()
-                    .sorted()
-                    .toList()
-                if (pads.isNotEmpty()) {
-                    events.add(DrumEvent(idx * stepSec, pads, idx))
-                    noteCount += pads.size
-                }
-            }
-        }
-
-        if (events.isEmpty()) {
-            throw IllegalArgumentException("Sheet chỉ có dấu nghỉ, không có nốt trống nào để đánh.")
-        }
-
-        return SongData(
-            name = "Sheet Text",
-            bpm = bpm,
-            events = events,
-            totalDurationSec = tokens.size * stepSec,
-            noteCount = noteCount,
-            skippedCount = 0
-        )
-    }
-
-    fun decodeBytes(bytes: ByteArray): String {
-        if (bytes.size >= 3 &&
-            bytes[0] == 0xEF.toByte() &&
-            bytes[1] == 0xBB.toByte() &&
-            bytes[2] == 0xBF.toByte()
-        ) {
-            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
-        }
-        if (bytes.size >= 2) {
-            if (bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
-                return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
-            }
-            if (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
-                return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
-            }
-        }
-        return try {
-            Charsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes))
-                .toString()
-        } catch (_: Exception) {
-            String(bytes, Charsets.ISO_8859_1)
-        }
-    }
-
-    fun parseSkyJson(jsonText: String, mapMode: MapMode): SongData {
-        val trimmed = jsonText.trim()
-        val songObj: JSONObject = when {
-            trimmed.startsWith("[") -> {
-                val arr = JSONArray(trimmed)
-                if (arr.length() == 0) throw IllegalArgumentException("File JSON rỗng.")
-                arr.getJSONObject(0)
-            }
-            trimmed.startsWith("{") -> JSONObject(trimmed)
-            else -> throw IllegalArgumentException("Cấu trúc file không đúng định dạng JSON.")
-        }
-
-        if (songObj.optBoolean("isEncrypted", false)) {
-            throw IllegalArgumentException(
-                "File JSON này đang bị mã hóa (isEncrypted: true). Hãy dùng bản chưa mã hóa."
-            )
-        }
-
-        val notesArr = songObj.optJSONArray("songNotes") ?: songObj.optJSONArray("notes")
-            ?: throw IllegalArgumentException("Không tìm thấy trường 'songNotes' trong file JSON.")
-
-        if (notesArr.length() == 0) {
-            throw IllegalArgumentException("Danh sách nốt trong file JSON trống.")
-        }
-
-        val parsed = ArrayList<Pair<Double, Int>>()
-        var skipped = 0
-
-        for (i in 0 until notesArr.length()) {
-            val item = notesArr.optJSONObject(i) ?: continue
-            val tSec = item.optDouble("time", 0.0) / 1000.0
-            if (tSec.isNaN() || tSec.isInfinite()) continue
-
-            val rawKey = item.optString("key", "")
-            val match = TRAILING_DIGIT_REGEX.find(rawKey) ?: continue
-            val idx = match.groupValues[1].toIntOrNull() ?: continue
-
-            val pad = when (mapMode) {
-                MapMode.STRICT -> {
-                    if (idx in 0..7) idx else {
-                        skipped++
-                        continue
+    private fun waitUntil(targetNano: Long, baseNanoRef: LongArray, myRunId: Long): Boolean {
+        var adjustedTarget = targetNano
+        while (!stopFlag.get() && runId.get() == myRunId) {
+            if (pauseFlag.get()) {
+                val pStart = System.nanoTime()
+                while (pauseFlag.get() && !stopFlag.get() && runId.get() == myRunId) {
+                    try {
+                        Thread.sleep(25L)
+                    } catch (_: InterruptedException) {
+                        if (stopFlag.get() || runId.get() != myRunId) return false
                     }
                 }
-                MapMode.MODULO -> ((idx % 8) + 8) % 8
-                MapMode.COMPRESS -> minOf(7, maxOf(0, idx / 2))
+                val delta = System.nanoTime() - pStart
+                baseNanoRef[0] += delta
+                adjustedTarget += delta
+                continue
             }
-            parsed.add(tSec to pad)
-        }
 
-        if (parsed.isEmpty()) {
-            throw IllegalArgumentException(
-                "Không có nốt phù hợp. Nếu là sheet 15 phím, hãy đổi Ánh xạ sang 'modulo' hoặc 'compress'."
-            )
-        }
-
-        parsed.sortBy { it.first }
-        val firstT = parsed[0].first
-        val normalized = parsed.map { (it.first - firstT) to it.second }
-
-        // Gom các nốt cách nhau <= 6ms thành chord để chạm đa điểm đồng thời
-        val events = ArrayList<DrumEvent>()
-        var groupT = normalized[0].first
-        val groupPads = sortedSetOf(normalized[0].second)
-
-        for (i in 1 until normalized.size) {
-            val (t, p) = normalized[i]
-            if (abs(t - groupT) <= 0.006) {
-                groupPads.add(p)
+            val remNano = adjustedTarget - System.nanoTime()
+            if (remNano <= 0L) return true
+            val remMs = remNano / 1_000_000L
+            if (remMs > 12L) {
+                try {
+                    Thread.sleep((remMs - 4L).coerceAtMost(20L))
+                } catch (_: InterruptedException) {
+                    if (stopFlag.get() || runId.get() != myRunId) return false
+                }
+            } else if (remMs > 2L) {
+                try {
+                    Thread.sleep(1L)
+                } catch (_: InterruptedException) {
+                    if (stopFlag.get() || runId.get() != myRunId) return false
+                }
             } else {
-                events.add(DrumEvent(groupT, groupPads.toList(), events.size))
-                groupT = t
-                groupPads.clear()
-                groupPads.add(p)
+                Thread.yield()
             }
         }
-        events.add(DrumEvent(groupT, groupPads.toList(), events.size))
-
-        val rawName = if (songObj.isNull("name")) "" else songObj.optString("name", "")
-        val bpm = if (songObj.isNull("bpm")) {
-            null
-        } else {
-            songObj.optDouble("bpm", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
-        }
-
-        return SongData(
-            name = rawName.ifBlank { "Không tên" },
-            bpm = bpm,
-            events = events,
-            totalDurationSec = events.last().timeSec + 0.5,
-            noteCount = parsed.size,
-            skippedCount = skipped
-        )
-    }
-
-    fun buildTestSong(): SongData {
-        val events = (0 until DrumPresets.PADS).map { pad ->
-            DrumEvent(timeSec = pad * 0.28, pads = listOf(pad), marker = pad)
-        }
-        return SongData(
-            name = "Test 8 nút",
-            bpm = null,
-            events = events,
-            totalDurationSec = DrumPresets.PADS * 0.28,
-            noteCount = DrumPresets.PADS,
-            skippedCount = 0
-        )
+        return false
     }
 }
